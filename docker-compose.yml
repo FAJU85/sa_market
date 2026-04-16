@@ -1,0 +1,79 @@
+version: '3.8'
+
+services:
+  # Main Trading Signals Bot Application
+  tadawul-signals-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tadawul-signals-bot
+    restart: unless-stopped
+    
+    # Environment variables
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Riyadh
+      - DATABASE_PATH=/app/data/signals.db
+    
+    # Ports for webhook endpoint
+    ports:
+      - "8000:8000"
+    
+    # Persistent volume for database
+    volumes:
+      - bot_data:/app/data
+    
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+    
+    # Health check
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/webhook/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    
+    # Logging configuration
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    
+    # Network configuration
+    networks:
+      - signals-network
+    
+  # Optional: Redis for caching (future use)
+  redis:
+    image: redis:7-alpine
+    container_name: tadawul-redis
+    restart: unless-stopped
+    profiles:
+      - optional
+    volumes:
+      - redis_data:/data
+    networks:
+      - signals-network
+    command: redis-server --appendonly yes
+
+# Named volumes
+volumes:
+  bot_data:
+    driver: local
+  redis_data:
+    driver: local
+
+# Networks
+networks:
+  signals-network:
+    driver: bridge

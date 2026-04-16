@@ -1,0 +1,39 @@
+# Core Framework
+aiogram>=3.4.0
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+
+# Database
+aiosqlite>=0.19.0
+
+# Configuration
+pydantic-settings>=2.1.0
+python-dotenv>=1.0.0
+
+# AI/ML
+openai>=1.10.0
+
+# System Utilities
+psutil>=5.9.0
+
+# HTTP Client (for external APIs)
+aiohttp>=3.9.0
+
+# Type hints and utilities
+typing-extensions>=4.9.0
+
+# Production server dependencies
+gunicorn>=21.2.0
+httptools>=0.6.0
+uvloop>=0.19.0
+
+# Development and Testing
+pytest>=7.4.0
+pytest-asyncio>=0.23.0
+pytest-cov>=4.1.0
+
+# Code Quality
+black>=24.1.0
+isort>=5.13.0
+flake8>=7.0.0
+mypy>=1.8.0
