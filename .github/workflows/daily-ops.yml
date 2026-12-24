@@ -1,0 +1,162 @@
+# Daily ops for FAJU85/sa_market: scheduled health checks only.
+# Push/PR CI stays with the existing workflows; this file adds no push/PR triggers.
+# No secrets are required or printed. Optional live check is gated on a repo variable.
+name: Daily Ops
+
+on:
+  schedule:
+    # 06:00 UTC = 09:00 Asia/Riyadh
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-ops
+  cancel-in-progress: false
+
+jobs:
+  hygiene:
+    name: Workflow lint + secret/hygiene scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint workflow files (actionlint)
+        run: >-
+          docker run --rm -v "$PWD:/repo" -w /repo
+          rhysd/actionlint:1.7.7 -color .github/workflows/*.yml
+      - name: Tracked sensitive-file and secret-pattern scan
+        run: |
+          python3 - <<'PYEOF'
+          import re, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          sensitive = re.compile(r"(^|/)(\.env($|\.(?!example$)[^/]+)|secrets\.toml$|[^/]*\.(pem|key|p12|pfx)$|id_rsa[^/]*$)")
+          bad = [f for f in files if sensitive.search(f)]
+          if bad:
+              print("Tracked sensitive files found (filenames only):")
+              print("\n".join(bad))
+          pattern = r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+          grep = subprocess.run(
+              ["git", "grep", "-l", "-I", "-E", pattern, "--", ".",
+               ":!docs/ops-checklist.md", ":!.github/workflows/daily-ops.yml"],
+              capture_output=True, text=True)
+          hits = grep.stdout.strip()
+          if hits:
+              print("Possible secrets in tracked files (filenames only):")
+              print(hits)
+          sys.exit(1 if (bad or hits) else 0)
+          PYEOF
+      - name: Tracked build-artifact check
+        run: |
+          python3 - <<'PYEOF'
+          import re, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad = [f for f in files if re.search(r"(^|/)__pycache__/|^data/.*\.(db|sqlite3?)$", f)]
+          if bad:
+              print("Tracked build artifacts / local databases:")
+              print("\n".join(bad))
+              sys.exit(1)
+          PYEOF
+
+  dependency-audit:
+    name: Python dependency audit (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Audit requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'pip-audit==2.7.3'
+          pip-audit -r requirements.txt
+
+  verify:
+    name: Compile check + Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Byte-compile all Python sources
+        run: python -m compileall -q bot_main.py config core modules services utils
+      - name: Build production image (no push)
+        run: docker build -t sa-market:daily-ops .
+      - name: Optional live health check (repo variable gated)
+        if: vars.DAILY_OPS_HEALTH_URL != ''
+        env:
+          HEALTH_URL: ${{ vars.DAILY_OPS_HEALTH_URL }}
+        run: curl -fsS --max-time 15 "$HEALTH_URL" > /dev/null
+  report:
+    name: Report result
+    needs: [hygiene, dependency-audit, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Log green or open/update failure issue
+        uses: actions/github-script@v7
+        env:
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          AUDIT_RESULT: ${{ needs.dependency-audit.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        with:
+          script: |
+            const results = {
+              hygiene: process.env.HYGIENE_RESULT,
+              'dependency-audit': process.env.AUDIT_RESULT,
+              verify: process.env.VERIFY_RESULT,
+            };
+            const failed = Object.entries(results).filter(([, r]) => r !== 'success');
+            if (failed.length === 0) {
+              core.info('GREEN: all daily-ops jobs passed.');
+              return;
+            }
+            const label = 'daily-ops';
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner, repo: context.repo.repo,
+                name: label, color: 'd73a4a',
+                description: 'Daily ops check failure',
+              });
+            } catch (e) {
+              if (e.status !== 422) throw e; // 422 = label already exists
+            }
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const lines = Object.entries(results).map(([j, r]) => `- ${j}: ${r}`).join('\n');
+            const body = [
+              'Daily ops check failed.', '',
+              lines, '',
+              `Run: ${runUrl}`,
+              `Commit: ${context.sha}`,
+              '',
+              'See docs/ops-checklist.md for triage steps. Close this issue once a run is green.',
+            ].join('\n');
+            const { data: open } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: 'open', labels: label, per_page: 20,
+            });
+            const existing = open.find(i => !i.pull_request && i.title.startsWith('Daily ops failure'));
+            if (existing) {
+              await github.rest.issues.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: existing.number, body,
+              });
+              core.info(`Updated failure issue #${existing.number}`);
+            } else {
+              const { data: created } = await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title: 'Daily ops failure', body, labels: [label],
+              });
+              core.info(`Created failure issue #${created.number}`);
+            }
